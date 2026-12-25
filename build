@@ -1,0 +1,2 @@
+#!/bin/sh
+cd "$(dirname "$0")" && clang -Os -framework AppKit -framework CoreData nt.m -o nt

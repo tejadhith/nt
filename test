@@ -1,0 +1,234 @@
+#!/bin/bash
+set -u
+cd "$(dirname "$0")" && ./build || exit 1
+T=nt-test-$$-$RANDOM
+DB="file:$HOME/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite?mode=ro"
+ok=0 bad=0 F= S= Q= G2= K= LG= mine= U=$'\xe2\x80\xa8'
+t() { if [ "$1" = "$2" ]; then ok=$((ok+1)); else bad=$((bad+1)); printf 'FAIL %s\n want: %q\n got:  %q\n' "$3" "$2" "$1"; fi; }
+no() { "$@" >/dev/null 2>&1; t $? 1 "refuses: ${*:2}"; }
+id() { "$@" | jq -r '.[0].id'; }
+where() { sqlite3 "$DB" "select f.ZFOLDERTYPE||' '||n.ZMARKEDFORDELETION from ZICCLOUDSYNCINGOBJECT n join ZICCLOUDSYNCINGOBJECT f on n.ZFOLDER=f.Z_PK where n.ZIDENTIFIER='$1'"; }
+seen() { osascript -e "tell application \"Notes\" to get plaintext of notes of (first folder whose name is \"$1\")" 2>/dev/null; }
+folders() { osascript -e "tell application \"Notes\" to count (folders whose name is \"$1\")" 2>/dev/null; }
+row() { ./nt cat "$1" | awk -F'\t' -v n="$2" '$1==n'; }
+short() { python3 -I -c '
+import json,sys
+s=[l.rstrip("\n").split("\t")[int(sys.argv[3])] for l in open(sys.argv[1]) if l.strip()]
+f=[r[sys.argv[4]] for r in json.load(open(sys.argv[2]))]
+s=[x for x in s if x];f=[x for x in f if x]
+bad=sum(1 for x in s if len([y for y in f if y.upper().startswith(x.upper())])!=1 or len(x)<min(8,len(max(f,key=len))))
+bad+=len(s)-len(set(s))
+print(bad)' "$@"; }
+end() {
+  [ -n "$G2" ] && ./nt rmdir "$G2" >/dev/null 2>&1
+  [ -n "$Q" ] && ./nt rmdir "$Q" >/dev/null 2>&1
+  [ -n "$S" ] && ./nt rmdir "$S" >/dev/null 2>&1
+  [ -n "$F" ] && ./nt rmdir "$F" >/dev/null 2>&1
+  if [ -n "$K" ]; then
+    for c in $(./nt -j ls | jq -r --arg k "$K" '.[]|select(.parent==$k)|.id'); do ./nt rmdir "$c" >/dev/null 2>&1; done
+    ./nt rmdir "$K" >/dev/null 2>&1
+  fi
+  if [ -n "$LG" ]; then
+    { cat "$tmp.log" 2>/dev/null; grep -v -e '^filler ' -e '\tno longer exists$' "$LG"; } >"$tmp.keep"
+    if [ -s "$tmp.keep" ]; then cat "$tmp.keep" >"$LG"; else rm -f "$LG"; fi
+  fi
+  [ -n "$mine" ] && kill "$mine"
+  rm -f "$tmp".*
+}
+tmp=${TMPDIR:-/tmp}/nt-test-$$
+trap end EXIT
+pgrep -x Notes >/dev/null || { open -gj -a Notes; sleep 3; mine=$(pgrep -x Notes); }
+
+F=$(id ./nt -j mkdir "$T")
+[ ${#F} = 36 ] || { echo "mkdir failed"; exit 1; }
+t "$(./nt -j ls | jq -r --arg f "$F" '.[]|select(.id==$f)|.type+" "+.title')" "folder $T" "mkdir in On My Mac"
+L=$(./nt -j ls | jq -r --arg f "$F" '.[]|select(.id==$f)|.parent')
+t "$(./nt -j ls | jq -r --arg l "$L" '.[]|select(.id==$l)|.type+" "+(.parent|tostring)')" "account null" "folder's parent is an account"
+t "$(./nt ls | awk -F'\t' -v f="${F:0:8}" '$2==f{print $1,$3}')" "folder $T" "ls prints short ids"
+./nt ls >"$tmp.ls" && ./nt -j ls >"$tmp.lsj"
+t "$(short "$tmp.ls" "$tmp.lsj" 1 id)" 0 "ls short ids are unique prefixes"
+S=$(id ./nt -j mkdir "sub-$T" "$F")
+t "$(./nt -j ls | jq -r --arg s "$S" '.[]|select(.id==$s)|.title+" "+.parent')" "sub-$T $F" "mkdir subfolder"
+t "$(./nt ls | awk -F'\t' -v s="${S:0:8}" '$2==s{print $4}')" "${F:0:8}" "ls prints short parent ids"
+sleep 1
+t "$(folders "$T")" 1 "Notes.app sees the folder"
+
+N=$(id ./nt -j new "$F" "Title $T" "body one" "[ ] item a" "[x] item b")
+t ${#N} 36 "new -j prints a full id"
+t "$(./nt cat "$N" | cut -f1-3,5)" "$(printf '0\t0\t\tTitle %s\n1\t3\t\tbody one\n2\t103\t0\titem a\n3\t103\t1\titem b' "$T")" "new + cat"
+A=$(./nt -j cat "$N" | jq -r '.[2].todo') B=$(./nt -j cat "$N" | jq -r '.[3].todo')
+[[ $A =~ ^[0-9A-F-]{36}$ && $B != "$A" ]]; t $? 0 "checklist ids"
+t "$(row "$N" 2 | cut -f4)" "${A:0:8}" "cat prints short todo ids"
+t "$(./nt -j cat "$N" | jq -c '[.[]|[.n,.style,.done,(.todo!=null),.text]]')" "[[0,0,null,false,\"Title $T\"],[1,3,null,false,\"body one\"],[2,103,false,true,\"item a\"],[3,103,true,true,\"item b\"]]" "cat -j"
+t "$(./nt cat "Title $T" | cut -f5 | head -1)" "Title $T" "cat by title"
+t "$(./nt cat "${N:0:8}" | cut -f5 | head -1)" "Title $T" "cat by short id"
+t "$(./nt cat "$(tr A-F a-f <<<"${N:0:6}")" | cut -f5 | head -1)" "Title $T" "cat by lower-case 6-character prefix"
+no ./nt cat "${N:0:3}"
+t "$(./nt ls "$F" | cut -f1,2)" "${N:0:8}	Title $T" "ls folder"
+t "$(./nt ls "$T" | cut -f1)" "${N:0:8}" "ls folder by name"
+t "$(./nt -j ls "$F" | jq -r '.[0].id')" "$N" "ls folder -j"
+t "$(./nt grep "$T" | cut -f1,3)" "${N:0:8}	$T" "grep gives the folder by title"
+t "$(./nt grep "TITLE $(tr a-z A-Z <<<"$T")" | cut -f1)" "${N:0:8}" "grep ignores case"
+t "$(./nt grep "body one" | grep -c "${N:0:8}")" 1 "grep body text"
+t "$(./nt -j grep "$T" | jq -r '.[0].id')" "$N" "grep -j"
+
+./nt add "$N" "more text" "[ ] item c" "[x] two
+lines" >/dev/null
+t "$(./nt cat "$N" | cut -f1-3 | tail -3)" "$(printf '4\t3\t\n5\t103\t0\n6\t103\t1')" "add styles"
+t "$(./nt -j cat "$N" | jq -r '.[6].text')" "two${U}lines" "newline in item is U+2028"
+t "$(./nt cat "$N" | wc -l | tr -d ' ')" 7 "add line count"
+C=$(./nt -j cat "$N" | jq -r '.[5].todo')
+
+./nt set "$N" 1 "body edited" >/dev/null
+t "$(row "$N" 1 | cut -f2,5)" "3	body edited" "set by line"
+./nt set "$N" "$A" "item a2" >/dev/null
+t "$(row "$N" 2 | cut -f2-5)" "103	0	${A:0:8}	item a2" "set by todo keeps id and state"
+./nt set "$N" "${A:0:4}" "[x] item a3" >/dev/null
+t "$(row "$N" 2 | cut -f3-5)" "1	${A:0:8}	item a3" "set by 4-character todo prefix, marker ticks"
+./nt set "$N" 4 "[ ] now a todo" >/dev/null
+t "$(row "$N" 4 | cut -f2,3,5)" "103	0	now a todo" "set turns body into a todo"
+t "$(./nt -j set "$N" 0 "Title $T" | jq -r '.[0].text')" "Title $T" "set -j prints the note"
+t "$(./nt -j cat "$N" | jq -r '.[2].todo')" "$A" "todo id survives set"
+
+./nt untick "$N" "$A" >/dev/null
+t "$(row "$N" 2 | cut -f3,4)" "0	${A:0:8}" "untick by id"
+./nt tick "$N" "$(tr A-F a-f <<<"${C:0:8}")" >/dev/null
+t "$(row "$N" 5 | cut -f3,4)" "1	${C:0:8}" "tick by lower-case short id"
+./nt untick "$N" 3 >/dev/null
+t "$(row "$N" 3 | cut -f3,4)" "0	${B:0:8}" "untick by line"
+./nt tick "$N" 3 >/dev/null
+t "$(row "$N" 3 | cut -f3)" 1 "tick by line"
+t "$(grep -ci -e "$F" -e "$S" -e "$N" ~/Library/Caches/nt/queue 2>/dev/null)" 0 "On My Mac changes queue no iCloud upload"
+
+before=$(./nt cat "$N")
+t "$(./nt set "$N" 1 "edit" -e "stale text" 2>/dev/null)" "$(row "$N" 1)" "-e mismatch prints the line"
+no ./nt set "$N" 1 "edit" -e "stale text"
+t "$(./nt set "$N" 1 x -e nope 2>&1 >/dev/null)" "nt: line 1 has changed" "-e mismatch message"
+no ./nt -e "item a3" tick "$N" 1
+no ./nt untick "$N" "$A" -e "item a"
+t "$(./nt cat "$N")" "$before" "-e mismatch writes nothing"
+t "$(./nt -j untick "$N" 2 -e nope 2>/dev/null | jq -r '.[0].todo')" "$A" "-e mismatch with -j"
+t "$(./nt -e "item a3" tick "$N" "$A" | awk -F'\t' '$1==2{print $3}')" 1 "-e match ticks"
+t "$(./nt set "$N" 1 "body edited again" -e "body edited" | awk -F'\t' '$1==1{print $5}')" "body edited again" "-e match sets"
+t "$(./nt -e "two
+lines" untick "$N" 6 | awk -F'\t' '$1==6{print $3}')" 0 "-e matches a soft line break"
+
+no ./nt cat "no such note $T"
+no ./nt tick "$N" 1
+no ./nt set "$N" 99 x
+no ./nt set "$N" "$A"
+no ./nt set "$N" ZZZZ x
+no ./nt set "$N" 1 x -e
+no ./nt rmdir "$F"
+no ./nt bogus
+t "$(./nt cat "no such note $T" 2>&1)" "nt: no Note no such note $T" "error message"
+
+Q=$(id ./nt -j mkdir "dup-$T" "$F")
+D1=$(id ./nt -j new "$Q" "Dup $T" first) D2=$(id ./nt -j new "$Q" "Dup $T" second)
+no ./nt cat "Dup $T"
+./nt cat "Dup $T" 2>"$tmp.err" >/dev/null
+t "$(head -1 "$tmp.err")" "nt: several Note Dup $T" "ambiguous title message"
+t "$(tail -n +2 "$tmp.err" | cut -f1 | sort | tr '\n' ' ')" "$(printf '%s\n' "${D1:0:8}" "${D2:0:8}" | sort | tr '\n' ' ')" "ambiguous title lists the matches"
+./nt rm "$D1" >/dev/null
+t "$(./nt cat "Dup $T" | awk -F'\t' '$1==1{print $5}')" second "title lookup skips Recently Deleted"
+t "$(./nt cat "$D1" | awk -F'\t' '$1==1{print $5}')" first "trashed note by full id"
+t "$(./nt cat "${D1:0:8}" | awk -F'\t' '$1==1{print $5}')" first "trashed note by short id"
+t "$(./nt grep "Dup $T" | cut -f1,3)" "$(printf '%s\t%s\n%s\tRecently Deleted' "${D2:0:8}" "dup-$T" "${D1:0:8}")" "grep: live first, then Recently Deleted"
+G1=$(id ./nt -j mkdir "gone-$T" "$Q")
+./nt rmdir "$G1" >/dev/null
+G2=$(id ./nt -j mkdir "gone-$T" "$Q")
+t "$(./nt -j ls "gone-$T" | jq length)" 0 "folder title lookup skips deleted folders"
+t "$(./nt rmdir "gone-$T")" "${G2:0:8}" "rmdir by title"
+G2=
+
+Z=$(id ./nt -j new "$Q" "Many $T")
+for r in 1 2 3 4 5; do
+  a=(); for i in $(seq 300); do a+=("[ ] z$r-$i"); done
+  ./nt add "$Z" "${a[@]}" >/dev/null
+  p=$(./nt -j cat "$Z" | jq -r '[.[].todo|select(.)|.[0:4]]|group_by(.)|map(select(length>1))|.[0][0]//empty')
+  [ -n "$p" ] && break
+done
+if [ -n "$p" ]; then
+  no ./nt tick "$Z" "$p"
+  ./nt tick "$Z" "$p" 2>"$tmp.err" >/dev/null
+  t "$(head -1 "$tmp.err")" "nt: several line $p" "ambiguous todo prefix message"
+  [ "$(tail -n +2 "$tmp.err" | wc -l)" -ge 2 ]; t $? 0 "ambiguous todo prefix lists the lines"
+else
+  echo "skip: no shared 4-character todo prefix in 1500 items"
+fi
+./nt cat "$Z" >"$tmp.cat" && ./nt -j cat "$Z" >"$tmp.catj"
+t "$(short "$tmp.cat" "$tmp.catj" 3 todo)" 0 "todo short ids are unique prefixes"
+t "$(./nt rmdir "$Q")" "${Q:0:8}" "rmdir the duplicates folder"
+Q=
+
+want=$(./nt cat "$N")
+sleep 2
+t "$(./nt cat "$N")" "$want" "Notes.app leaves the edits alone"
+t "$(seen "$T")" "$(printf 'Title %s\nbody edited again\nitem a3\nitem b\nnow a todo\nitem c\ntwo%slines' "$T" "$U")" "Notes.app sees the text"
+
+osascript -e "tell application \"Notes\" to make new note at (first folder whose name is \"$T\") with properties {body:\"Made $T<br>plain\"}" >/dev/null
+O=$(./nt ls "$F" | awk -F'\t' -v t="Made $T" '$2==t{print $1}')
+t "$(./nt cat "$O" | cut -f5)" "$(printf 'Made %s\nplain' "$T")" "cat a note Notes.app made"
+./nt add "$O" "[ ] added" >/dev/null
+t "$(./nt cat "$O" | cut -f2,3,5)" "$(printf '%s\t\tMade %s\n3\t\tplain\n103\t0\tadded' "$(row "$O" 0 | cut -f2)" "$T")" "add to a note Notes.app made"
+./nt tick "$O" 2 >/dev/null && ./nt set "$O" 1 "plain edited" >/dev/null
+t "$(./nt cat "$O" | cut -f3,5 | tail -2)" "$(printf '\tplain edited\n1\tadded')" "edit a note Notes.app made"
+sleep 1
+t "$(osascript -e "tell application \"Notes\" to get plaintext of (first note of (first folder whose name is \"$T\") whose name is \"Made $T\")")" "$(printf 'Made %s\nplain edited\nadded' "$T")" "Notes.app sees edits to its note"
+t "$(./nt rm "$O")" "$O" "rm a note Notes.app made"
+
+t "$(./nt mv "$N" "$S")" "${N:0:8}" "mv"
+t "$(./nt ls "$S" | cut -f1)" "${N:0:8}" "mv: in subfolder"
+t "$(./nt ls "$F" | wc -l | tr -d ' ')" 0 "mv: gone from folder"
+t "$(./nt cat "$N")" "$want" "mv keeps the text"
+t "$(where "$N")" "0 0" "mv: in a regular folder"
+
+t "$(id ./nt -j rm "$N")" "$N" "rm"
+t "$(where "$N")" "1 0" "rm: in Recently Deleted, not deleted"
+t "$(./nt ls "$S" | wc -l | tr -d ' ')" 0 "rm: gone from folder"
+t "$(./nt grep "Title $T" | cut -f1,3)" "${N:0:8}	Recently Deleted" "rm: grep shows it in Recently Deleted"
+
+M=$(id ./nt -j new "$S" "Second $T")
+t "$(./nt rmdir "$S")" "${S:0:8}" "rmdir"
+t "$(where "$M")" "1 0" "rmdir: note in Recently Deleted"
+t "$(./nt -j ls | jq --arg s "$S" '[.[]|select(.id==$s)]|length')" 0 "rmdir: folder gone"
+S=
+t "$(./nt rmdir "$F")" "${F:0:8}" "rmdir top folder"
+F=
+sleep 1
+t "$(folders "$T")" 0 "Notes.app: folder gone"
+
+K=$(id ./nt -j mkdir "nt-skill-$T")
+awk '/^```sh$/{f=1;next}/^```$/{f=0}f' skills/nt/SKILL.md >"$tmp.sh"
+t "$(grep -c . "$tmp.sh")" 17 "skill examples found"
+t "$(PATH="$PWD:$PATH" F="${K:0:8}" bash -c 'while IFS= read -r l; do eval "$l" >/dev/null 2>>"$1" || echo "$l"; done <"$2"; echo "$N" >"$3"' _ "$tmp.skerr" "$tmp.sh" "$tmp.skn")" "" "every skill example runs"
+t "$(cat "$tmp.skerr")" "" "skill examples print no errors"
+X=$(cat "$tmp.skn")
+t "$(./nt cat "$X" | cut -f2,3,5)" "$(printf '0\t\tGroceries\n3\t\tFor the weekend\n103\t0\tmilk\n103\t0\t12 eggs\n103\t0\tbread\n3\t\tPay by card')" "skill examples leave the note as described"
+t "$(./nt grep "Groceries" | awk -F'\t' -v x="$X" '$1==x{print $3}')" "Recently Deleted" "skill examples end in Recently Deleted"
+t "$(./nt -j ls | jq --arg k "$K" '[.[]|select(.parent==$k)]|length')" 0 "skill examples remove their subfolder"
+t "$(./nt -j ls "$K" | jq length)" 0 "skill examples leave the folder empty"
+t "$(./nt rmdir "$K")" "${K:0:8}" "rmdir the skill folder"
+K=
+
+LG=~/Library/Caches/nt/log
+cp "$LG" "$tmp.log" 2>/dev/null
+for i in $(seq 1000); do printf 'filler %06d %s\n' "$i" "$(printf x%.0s $(seq 61))"; done >"$LG"
+gone() {
+  perl -e 'use Fcntl ":flock"; open my $f, ">>", $ARGV[0] or die; flock $f, LOCK_EX; print $f "$ARGV[1]\n"' ~/Library/Caches/nt/queue "$1"
+  ./nt sync >/dev/null 2>&1; t $? 0 "sync drops an item that no longer exists"
+}
+Z1=$(uuidgen) Z2=$(uuidgen)
+gone "$Z1"
+n=$(wc -c <"$LG" | tr -d " ")
+t "$(( n <= 32768 && n > 32768 - 200 ))" 1 "log over 64 KB keeps its last 32 KB ($n bytes)"
+t "$(head -1 "$LG" | grep -cE '^filler [0-9]{6} x{61}$')" 1 "log trimmed at a line boundary"
+t "$(tail -1 "$LG" | cut -f2,3)" "$Z1	no longer exists" "log keeps the newest line"
+h=$(head -1 "$LG")
+gone "$Z2"
+t "$(head -1 "$LG")" "$h" "log under 64 KB isn't trimmed"
+t "$(wc -c <"$LG" | tr -d " ")" "$(( n + $(tail -1 "$LG" | wc -c) ))" "log under 64 KB only grows"
+t "$(grep -ci -e "$Z1" -e "$Z2" ~/Library/Caches/nt/queue)" 0 "items that no longer exist leave the queue"
+
+echo "$ok passed, $bad failed"
+[ $bad = 0 ]

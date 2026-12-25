@@ -1,0 +1,84 @@
+#!/bin/bash
+set -u
+cd "$(dirname "$0")" && ./build || exit 1
+T=nt-icloud-test-$$-$RANDOM
+DB="file:$HOME/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite?mode=ro"
+tmp=${TMPDIR:-/tmp}/nt-icloud-test-$$
+ok=0 bad=0 F= S= cold= slow=0
+t() { if [ "$1" = "$2" ]; then ok=$((ok+1)); else bad=$((bad+1)); printf 'FAIL %s\n want: %q\n got:  %q\n' "$3" "$2" "$1"; fi; }
+q() { sqlite3 "$DB" "$1"; }
+ver() { q "select s.ZCURRENTLOCALVERSION||' '||s.ZLATESTVERSIONSYNCEDTOCLOUD from ZICCLOUDSYNCINGOBJECT o join ZICCLOUDSTATE s on o.ZCLOUDSTATE=s.Z_PK where o.ZIDENTIFIER='$1'"; }
+synced() { local v; v=$(ver "$1"); [ "${v% *}" = "${v#* }" ] && [ "${v#* }" != 0 ]; }
+now() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
+up() {
+  local i out
+  out=$(./nt sync 2>&1); t "$?:$out" "0:" "nt sync: $2"
+  synced "$1"; t $? 0 "$2"
+  if [ -n "$cold" ]; then
+    for i in $(seq 20); do pgrep -x Notes >/dev/null || break; sleep .25; done
+    pgrep -x Notes >/dev/null; t $? 1 "Notes.app quit after: $2"
+  fi
+}
+run() {
+  local s e
+  s=$(now); "${@:2}" >"$tmp.out" 2>"$tmp.err"; e=$(now)
+  t "$(cat "$tmp.err")" "" "no warning: $1"
+  t "$(echo "$e - $s < 1" | bc)" 1 "$1 returns in under a second ($(echo "$e - $s" | bc)s)"
+  [ "$(echo "$e - $s > $slow" | bc)" = 1 ] && slow=$(echo "$e - $s" | bc)
+}
+jid() { run "$@"; jq -r '.[0].id' "$tmp.out"; }
+dat() { q "select hex(d.ZDATA) from ZICCLOUDSYNCINGOBJECT o join ZICNOTEDATA d on o.ZNOTEDATA=d.Z_PK where o.ZIDENTIFIER='$1'"; }
+step() { local d; run "$@"; d=$(dat "$N"); up "$N" "$1 reaches iCloud"; t "$(dat "$N")" "$d" "$1: Notes.app keeps nt's text, fonts and ids"; }
+end() {
+  [ -n "$S" ] && ./nt rmdir "$S" >/dev/null 2>&1
+  [ -n "$F" ] && ./nt rmdir "$F" >/dev/null 2>&1
+  rm -f "$tmp".*
+}
+trap end EXIT
+a=$(q "select ZIDENTIFIER from ZICCLOUDSYNCINGOBJECT where ZACCOUNTTYPE=1 and ZMARKEDFORDELETION=0")
+[ "$(wc -w <<<"$a" | tr -d " ")" = 1 ] || { echo "skip: needs exactly one iCloud account"; exit 0; }
+pgrep -x Notes >/dev/null || cold=1
+if [ -n "$cold" ]; then echo "Notes.app is not running: checking that nt starts it hidden and quits it"; else echo "Notes.app is running"; fi
+grep -qs . ~/Library/Caches/nt/queue && { echo "nt has uploads pending from before: run nt sync first"; exit 1; }
+
+F=$(jid mkdir ./nt -j mkdir "$T" "$a")
+[ ${#F} = 36 ] || { echo "mkdir failed"; exit 1; }
+up "$F" "new folder reaches iCloud"
+S=$(jid mkdir ./nt -j mkdir "sub-$T" "$F")
+up "$S" "new subfolder reaches iCloud"
+N=$(jid new ./nt -j new "$F" "Sync $T" "body" "[ ] one" "[ ] two")
+up "$N" "new note reaches iCloud"
+
+step add ./nt add "$N" "[ ] three" "more"
+step set ./nt -e body set "$N" 1 "body edited"
+ids=$(./nt -j cat "$N" | jq -c '[.[].todo]')
+step tick ./nt -e one tick "$N" 2
+step untick ./nt -e one untick "$N" 2
+t "$(./nt -j cat "$N" | jq -c '[.[].todo]')" "$ids" "checklist ids survive"
+step mv ./nt mv "$N" "$S"
+t "$(./nt ls "$S" | cut -f1)" "${N:0:8}" "mv: Notes.app leaves the note where nt put it"
+step "mv back" ./nt mv "$N" "$F"
+t "$(./nt cat "$N" | cut -f2,3,5)" "$(printf '0\t\tSync %s\n3\t\tbody edited\n103\t0\tone\n103\t0\ttwo\n103\t0\tthree\n3\t\tmore' "$T")" "text survives"
+step rm ./nt rm "$N"
+t "$(q "select f.ZFOLDERTYPE||' '||n.ZMARKEDFORDELETION from ZICCLOUDSYNCINGOBJECT n join ZICCLOUDSYNCINGOBJECT f on n.ZFOLDER=f.Z_PK where n.ZIDENTIFIER='$N'")" "1 0" "rm: Notes.app leaves the note in Recently Deleted"
+
+M=$(jid new ./nt -j new "$S" "Second $T" "x")
+up "$M" "second note reaches iCloud"
+run rmdir ./nt rmdir "$S"
+up "$M" "rmdir: its note reaches iCloud's Recently Deleted"
+
+B=$(jid burst ./nt -j new "$F" "Burst $T" "[ ] a" "[ ] b" "[ ] c")
+for i in 1 2 3; do run "burst tick $i" ./nt tick "$B" "$i"; done
+run "burst add" ./nt add "$B" "[ ] d"
+up "$B" "a burst of changes during one upload"
+t "$(./nt cat "$B" | cut -f3 | tail -4 | tr '\n' ' ')" "1 1 1 0 " "burst: every change kept"
+run "burst rm" ./nt rm "$B"
+up "$B" "burst rm"
+S=
+run "rmdir top folder" ./nt rmdir "$F"
+t "$(cat "$tmp.out")" "${F:0:8}" "rmdir top folder prints its id"
+F=
+
+echo "$ok passed, $bad failed; slowest write took ${slow}s"
+echo "The two scratch folders are deleted here; iCloud deletes them when Notes.app next syncs them."
+[ $bad = 0 ]
